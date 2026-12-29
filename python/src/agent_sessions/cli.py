@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import typer
-from typer.core import TyperGroup
+from typer._click.core import Context as ClickContext  # what `parse_args` takes: no public name
+from typer.core import TyperCommand, TyperGroup, TyperOption
 
 from agent_sessions import (
     __version__,
@@ -41,6 +42,7 @@ from agent_sessions import (
     tab,
     title,
     usage,
+    worktrees,
 )
 from agent_sessions._output import _started
 from agent_sessions.claude import process, tmux
@@ -81,8 +83,44 @@ def rewrite_argv(argv: list[str], commands: frozenset[str]) -> list[str]:
     return argv
 
 
+def _option_words(command: TyperGroup | TyperCommand, *, flags: bool) -> frozenset[str]:
+    """Every spelling of the command's options that take a value, or of its flags."""
+    return frozenset(
+        word
+        for param in command.params
+        if isinstance(param, TyperOption) and param.is_flag == flags
+        for word in (*param.opts, *param.secondary_opts)
+    )
+
+
+class _RootGroup(TyperGroup):
+    """`ccs`, whose `-w` may come without a name (`root_options.name_bare_worktree`)."""
+
+    def parse_args(self, ctx: ClickContext, args: list[str]) -> list[str]:
+        if not ctx.resilient_parsing:  # a TAB: the line is not finished
+            args = root_options.name_bare_worktree(
+                args,
+                _option_words(self, flags=False),
+                _option_words(self, flags=True),
+                before_command=True,
+            )
+        return super().parse_args(ctx, args)
+
+
+class _NewCommand(TyperCommand):
+    """`ccs new`, whose `-w` may come without a name."""
+
+    def parse_args(self, ctx: ClickContext, args: list[str]) -> list[str]:
+        if not ctx.resilient_parsing:
+            args = root_options.name_bare_worktree(
+                args, _option_words(self, flags=False), _option_words(self, flags=True)
+            )
+        return super().parse_args(ctx, args)
+
+
 app = typer.Typer(
     name="ccs",
+    cls=_RootGroup,
     help="Run, list, attach to and supervise Claude Code sessions.",
     invoke_without_command=True,
     add_completion=True,
@@ -448,7 +486,13 @@ def main(
         ),
     ] = None,
     worktree: Annotated[
-        str, typer.Option("--worktree", "-w", help="With no command: name its git worktree.")
+        str,
+        typer.Option(
+            "--worktree",
+            "-w",
+            metavar="[NAME]",
+            help="With no command: run in a new git worktree (see `ccs new --help`).",
+        ),
     ] = "",
     no_worktree: Annotated[
         bool,
@@ -499,7 +543,10 @@ def _split_words(
     )
 
 
-@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(
+    cls=_NewCommand,
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
 def new(
     ctx: typer.Context,
     dir_word: Annotated[
@@ -513,7 +560,8 @@ def new(
     prompt: Annotated[str | None, typer.Argument(metavar="[PROMPT]", help="First message.")] = None,
     *,
     name: Annotated[
-        str, typer.Option("--name", "-n", help="Session name (default <dir>-<HHMM>).")
+        str,
+        typer.Option("--name", "-n", help="Session name (default: -w's NAME, else <dir>-<HHMM>)."),
     ] = "",
     detach: Annotated[
         bool, typer.Option("--detach", "-d", help="Start it and do not attach.")
@@ -522,7 +570,14 @@ def new(
         bool, typer.Option("--create-dir", help="Create DIR if missing.")
     ] = False,
     worktree: Annotated[
-        str, typer.Option("--worktree", "-w", help="Name the session's git worktree.")
+        str,
+        typer.Option(
+            "--worktree",
+            "-w",
+            metavar="[NAME]",
+            help="Run in a git worktree: NAME (also the session's name without -n), or left out, "
+            "named after the session. DIR goes before it.",
+        ),
     ] = "",
     no_worktree: Annotated[
         bool,
@@ -597,7 +652,10 @@ def new(
         raise typer.BadParameter(WORKTREE_OR_NOT)
     if not worktree and not no_worktree:  # either one here wins over both before the command
         worktree, no_worktree = root.worktree, root.no_worktree
-    if worktree in {"auto", "never"}:
+    if worktree in {".", ".."} or worktree.startswith(("/", "~", "./", "../")):
+        msg = f"-w {worktree}: that is a folder, not a worktree name; put it before -w"
+        raise typer.BadParameter(msg)
+    if worktree in worktrees.MODES:
         msg = f"-w {worktree}: `auto` and `never` are reserved; name the worktree something else"
         raise typer.BadParameter(msg)
     # None: `[new] worktree` decides (issue #30).

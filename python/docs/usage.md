@@ -126,10 +126,10 @@ either place, are an error. `--account` there works with every command: see
 
 | Option                                 | Meaning                                                                                                                            |
 | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `-n`, `--name`                         | Session name. Default `<dir>-<HHMM>`.                                                                                              |
+| `-n`, `--name`                         | Session name. Default: the NAME given to `-w`, else `<dir>-<HHMM>`.                                                                |
 | `-d`, `--detach`                       | Start it and do not attach. With no DIR, a detached session goes to `[new] detached_default_dir`.                                  |
 | `--create-dir`                         | Create DIR if it is missing.                                                                                                       |
-| `-w`, `--worktree NAME`                | Name the session's git worktree (`claude --worktree NAME`). See [Worktrees](#a-git-worktree-per-session).                          |
+| `-w`, `--worktree [NAME]`              | Run in a git worktree: NAME, or one named after the session. See [Worktrees](#a-git-worktree-per-session).                         |
 | `--no-worktree`                        | Run in DIR itself, not in a new git worktree, for this launch.                                                                     |
 | `-m`, `--model`, `--agent`, `--effort` | Passed to claude; defaults from `[new]`.                                                                                           |
 | `--perm MODE`                          | `claude --permission-mode MODE`, or `danger` (`--dangerously-skip-permissions`) or `settings` (no flag: claude's settings decide). |
@@ -185,7 +185,7 @@ nothing was started; an agent told "cannot tell" over MCP gets a result, not a t
 does not retry. A `resume` of the same session inside two minutes of an unconfirmed attempt starts
 nothing and says the same; after the two minutes it starts a new one. Where ccs's own supervisor
 meets it, it waits out the two minutes and binds nothing (the supervisor's wider handling is in
-https://github.com/Richard-Lynch/agent-sessions/issues/264). If the record of the attempt cannot be
+https://github.com/code-is-magic/agent-sessions/issues/264). If the record of the attempt cannot be
 saved, the message gains one line saying so and the outcome is unchanged.
 A job first seen listed as ended with no process at the
 very last look is a failure that says what was seen. Nothing is promised for a job listed as ended
@@ -234,12 +234,27 @@ that worktree or branch already exists, `-2`, `-3`… is appended. `new` prints 
 
 - **Not in a repo, a repo with no commit yet (git cannot branch it), or already in a worktree**
   under `.claude/worktrees/`: the session runs in the folder itself, as before.
-- **`-w NAME`** names the worktree (any name but `auto` and `never`); **`--no-worktree`** turns it off for one launch;
-  **`[new] worktree = "never"`** turns it off everywhere (the default is `"auto"`).
+- **`--no-worktree`** turns it off for one launch; **`[new] worktree = "never"`** turns it off
+  everywhere (the default is `"auto"`).
+- **`-w`** asks for a worktree whatever the config says, also from inside another worktree.
+- **`-n` and `-w` fill in for each other:**
+
+  | Options             | Session name    | Worktree                                                   |
+  | ------------------- | --------------- | ---------------------------------------------------------- |
+  | none                | `<dir>-<HHMM>`  | if `[new] worktree` says so, named after the session       |
+  | `-n fix`            | `fix`           | if `[new] worktree` says so, named after the session       |
+  | `-n fix -w`         | `fix`           | `fix`                                                      |
+  | `-w`                | `<dir>-<HHMM>`  | named after the session                                    |
+  | `-n fix -w tree`    | `fix`           | `tree`                                                     |
+  | `-w tree`           | `tree`          | `tree`                                                     |
+
+- **The word after `-w` is always its name**, unless it is another option: a folder goes before it
+  (`ccs new ~/code/my-repo -w`, `ccs -w -d ~/code/my-repo`). `ccs -w new` is refused, as it reads
+  both ways: use `ccs new -w`. A name given to `-w` is used as it is (any but `auto` and `never`).
 - **Never for** keepalive sessions (the supervisor's fresh starts), `adopt` and `resume`. A resumed
   session keeps the folder it ran in.
 - **The MCP `new_session`** follows the same rules; its `worktree` argument takes `"auto"`,
-  `"never"` or a name.
+  `"never"` or a name (the session's too, without `name`).
 - **Trust** is the repo's: Claude opens a worktree of a repo it trusts, so approving the repo
   (what `new --trust` does) covers every worktree in it.
 - **Listing:** REPO shows the repo's name (`agent-sessions`, not the worktree folder's), and the

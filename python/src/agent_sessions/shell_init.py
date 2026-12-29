@@ -253,7 +253,9 @@ def _option_specs(command: TyperGroup | TyperCommand) -> list[str]:
             else:
                 joiner = "=" if name.startswith("--") else "+"
                 message = _escape_colons(_metavar(param))
-                specs.append(_q(f"{exclusive}{name}{joiner}{described}:{message}:{_action(param)}"))
+                optional = ":" if (param.metavar or "").startswith("[") else ""  # `-w [NAME]`
+                value = f"{optional}{message}:{_action(param)}"
+                specs.append(_q(f"{exclusive}{name}{joiner}{described}:{value}"))
     if command.add_help_option:
         specs.append(_q("--help[Show this message and exit.]"))
     return specs

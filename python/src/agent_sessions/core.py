@@ -119,7 +119,7 @@ AGENTS_SOURCE = registry.AGENTS_SOURCE
 BACKGROUNDED_RE = re.compile(r"^backgrounded · (?P<id>[0-9a-f]{8}) ·", re.MULTILINE)
 FIND_WAIT = 5.0  # seconds for the new record to appear in `claude agents --json`
 # A new bg session can be listed long before its process is: 18 and 22 s on a Mac short of memory
-# (https://github.com/Richard-Lynch/agent-sessions/issues/157). While claude has printed its id and
+# (https://github.com/code-is-magic/agent-sessions/issues/157). While claude has printed its id and
 # not said it ended, the wait is this many times longer.
 SLOW_START = 6
 # How long after its start a background session with no process is taken to be starting, not dead.
@@ -648,7 +648,7 @@ def effective_state(session: Session, record: sessions.Record | None) -> Session
 
     The one place that tells stopped, starting and dead apart: stopped when cc verifiably stopped
     this job, starting when it was started moments ago (claude lists a session before its process:
-    https://github.com/Richard-Lynch/agent-sessions/issues/182), else dead.
+    https://github.com/code-is-magic/agent-sessions/issues/182), else dead.
     """
     if session.state is not State.DEAD:
         return session
@@ -1187,7 +1187,7 @@ def raise_audited(error: CcError, write: Callable[[], object]) -> NoReturn:
     """Write the audit line for a failure, then raise `error` itself.
 
     A write that fails adds a line to the message; it never changes the error's type or exit code
-    (a "cannot tell" start must stay one: https://github.com/Richard-Lynch/agent-sessions/issues/204).
+    (a "cannot tell" start must stay one: https://github.com/code-is-magic/agent-sessions/issues/204).
     """
     try:
         write()
@@ -1604,7 +1604,7 @@ def crew_send_resume(ctx: Context, uuid: str, by: str, authorize: Callable[[], N
 
     `authorize` re-checks the sender's scope while the crew cannot change, and the launch runs in
     the same hold; the slow finish runs after the lock is released, as in `crew_resume`
-    (https://github.com/Richard-Lynch/agent-sessions/issues/133).
+    (https://github.com/code-is-magic/agent-sessions/issues/133).
     """
     with contextlib.ExitStack() as stack, audit_lifecycle_failure(ctx, "resume", uuid, by):
         stack.enter_context(keepalive.crew_lifecycle_lock(ctx.paths))
@@ -1842,7 +1842,8 @@ class NewRequest:
     model: str | None = None
     agent: str | None = None
     effort: str | None = None
-    # A worktree name, "auto" or "never" ("" too); None: `[new] worktree`. Keepalive, resume and
+    # A worktree name (the session's too, without `name`), `worktrees.FROM_SESSION`, "auto" or
+    # "never" ("" too); None: `[new] worktree`. Keepalive, resume and
     # adopt leave it "": only a new session asked for by someone gets one by default (issue #30).
     worktree: str | None = ""
     trust: bool = True
@@ -1877,6 +1878,11 @@ def default_name(work_dir: Path, now: datetime | None = None) -> str:
     """`<dir>-<HHMM>`, local time."""
     now = now or datetime.now(tz=UTC).astimezone()
     return f"{work_dir.name or 'session'}-{now:%H%M}"
+
+
+def _asked_name(request: NewRequest, work_dir: Path) -> str:
+    """A new session's name before `unique_name`: its own, else its worktree's, else the default."""
+    return request.name or worktrees.given_name(request.worktree) or default_name(work_dir)
 
 
 def unique_name(base: str, taken: set[str]) -> str:
@@ -2732,7 +2738,7 @@ def _plan_new(ctx: Context, request: NewRequest, *, unique: bool) -> tuple[Launc
     )
     if trust_note:
         notes.append(trust_note)
-    base = request.name or default_name(work_dir)
+    base = _asked_name(request, work_dir)
     name = unique_name(base, _live_names(ctx)) if unique else base
     tree = _worktree_plan(ctx, request, work_dir, name)
     if tree.name:
@@ -2784,7 +2790,7 @@ def explain_new(ctx: Context, request: NewRequest) -> list[str]:
     cfg = ctx.config.new
     target = request.dir or (cfg.detached_default_dir if request.detach else ".")
     work_dir, _ = resolve_dir(target, expand(cfg.code_dir, ctx.paths.home), create=False)
-    name = unique_name(request.name or default_name(work_dir), _live_names(ctx))
+    name = unique_name(_asked_name(request, work_dir), _live_names(ctx))
     tree = _worktree_plan(ctx, request, work_dir, name)
     where = f"{tree.name} at {tree.path or '?'} ({tree.reason})" if tree.name else tree.reason
     if not ctx.multi:
@@ -5717,7 +5723,7 @@ def _typing_may_have_started() -> Generator[None]:
     """Distinguish a safe gate refusal from an error during or after typing.
 
     Any error, not only ccs's own: the text may have landed, and a caller that takes a crash for
-    "not sent" sends it twice (https://github.com/Richard-Lynch/agent-sessions/issues/170).
+    "not sent" sends it twice (https://github.com/code-is-magic/agent-sessions/issues/170).
     `NotTypedError` is the exception: nothing was typed, so it stays a plain refusal.
     """
     try:
@@ -6448,7 +6454,7 @@ def _bound_fresh(ctx: Context, entry: Keepalive, result: NewResult) -> NewResult
             f"old, stopped conversation, so `ccs supervise` may start a second session or stop "
             f"this one. Leave the entry off: `ccs keep {key} off`. The new session keeps running "
             f"unsupervised until the binding is fixed (tracked in "
-            f"https://github.com/Richard-Lynch/agent-sessions/issues/264). Do not restart it again"
+            f"https://github.com/code-is-magic/agent-sessions/issues/264). Do not restart it again"
         )
         return replace(result, notes=(*result.notes, note))
     return result

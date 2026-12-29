@@ -13,6 +13,8 @@ from pathlib import Path
 GIT_TIMEOUT = 10.0
 AUTO = "auto"
 NEVER = "never"
+# `-w` without a name: a worktree whatever the config says, named after the session.
+FROM_SESSION = "<session name>"
 MODES = (AUTO, NEVER)
 WORKTREES = (".claude", "worktrees")
 BRANCH_PREFIX = "worktree-"  # the branch claude makes for `--worktree NAME`
@@ -87,6 +89,11 @@ def safe_name(name: str) -> str:
     return safe or "session"
 
 
+def given_name(wanted: str | None) -> str:
+    """The name `wanted` gives the worktree itself; "" for a mode, or for nothing asked."""
+    return "" if wanted is None or wanted in {*MODES, FROM_SESSION} else wanted
+
+
 def _taken(roots: tuple[Path, ...], name: str) -> bool:
     if any((root.joinpath(*WORKTREES) / name).exists() for root in roots):
         return True
@@ -116,27 +123,42 @@ class Plan:
     reason: str
 
 
-def plan(work_dir: Path, wanted: str, session_name: str) -> Plan:
-    """Issue #30's rule. `wanted` is a name (`-w`), `auto` or `never`.
+ASKED = "-w: named after the session"
 
-    Auto: a worktree when `work_dir` is in a git repo and not already in a claude worktree.
+
+def plan(work_dir: Path, wanted: str, session_name: str) -> Plan:
+    """Issue #30's rule. `wanted` is a name (`-w NAME`), `FROM_SESSION` (`-w`), `auto` or `never`.
+
+    Auto: a worktree when `work_dir` is in a git repo and not already in a claude worktree. Asked
+    for with `-w`, there is always one: where git cannot make it, claude says why.
     """
-    if wanted == NEVER:
+    if wanted in {"", NEVER}:
         return Plan("", None, 'off (--no-worktree or [new] worktree = "never")')
     # Claude creates the worktree in the checkout it is launched from (a linked one's own top).
     top = checkout_root(work_dir)
-    if wanted != AUTO:
+    if given_name(wanted):
         path = top.joinpath(*WORKTREES, wanted) if top else None
         return Plan(wanted, path, "named with -w")
+    against = _against_auto(work_dir, top) if wanted == AUTO else ""
+    if against:
+        return Plan("", None, f"none: {against}")
+    reason = "auto: the folder is in a git repository" if wanted == AUTO else ASKED
     if top is None:
-        return Plan("", None, "none: not in a git repository")
-    if claude_worktree_root(work_dir.resolve()) is not None:
-        return Plan("", None, "none: already in a worktree under .claude/worktrees/")
-    if git(top, "rev-parse", "--verify", "--quiet", "HEAD") is None:
-        return Plan("", None, "none: the repository has no commit yet")
+        return Plan(safe_name(session_name), None, reason)
     main = main_root(work_dir)
     name = auto_name(top, session_name, *((main,) if main and main != top else ()))
-    return Plan(name, top.joinpath(*WORKTREES, name), "auto: the folder is in a git repository")
+    return Plan(name, top.joinpath(*WORKTREES, name), reason)
+
+
+def _against_auto(work_dir: Path, top: Path | None) -> str:
+    """Why `auto` makes no worktree for `work_dir`, in the checkout `top`; "" when it does."""
+    if top is None:
+        return "not in a git repository"
+    if claude_worktree_root(work_dir.resolve()) is not None:
+        return "already in a worktree under .claude/worktrees/"
+    if git(top, "rev-parse", "--verify", "--quiet", "HEAD") is None:
+        return "the repository has no commit yet"
+    return ""
 
 
 @dataclass(frozen=True)
