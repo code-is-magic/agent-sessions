@@ -315,6 +315,10 @@ def test_name_and_worktree_fill_in_for_each_other(
         assert argv[argv.index("--name") + 1] == session
         by_config = session if mode == "auto" else None
         assert worktree_arg(fake_claude) == (tree or by_config)
+        if made := worktree_arg(fake_claude):  # the fake claude makes it: free the name again
+            path = repo / ".claude" / "worktrees" / made
+            run_git("-C", str(repo), "worktree", "remove", "--force", str(path))
+            run_git("-C", str(repo), "branch", "-D", f"worktree-{made}")
 
 
 @pytest.mark.usefixtures("git_on_path")
