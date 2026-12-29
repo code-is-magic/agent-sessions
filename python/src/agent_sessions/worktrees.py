@@ -24,8 +24,23 @@ _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
 def git(path: Path, *args: str) -> str | None:
     """Stdout of `git -C path args`, `None` when git says no (or is absent)."""
+    done = _run(path, *args)
+    return done.stdout.strip() if done is not None and done.returncode == 0 else None
+
+
+def refusal(path: Path, *args: str) -> str:
+    """Run `git -C path args`: "" when it worked, else the first line of what git said."""
+    done = _run(path, *args)
+    if done is None:
+        return "git could not be run, or took too long"
+    if done.returncode == 0:
+        return ""
+    return next(iter(done.stderr.strip().splitlines()), f"exit code {done.returncode}")
+
+
+def _run(path: Path, *args: str) -> "subprocess.CompletedProcess[str] | None":
     try:
-        done = subprocess.run(
+        return subprocess.run(
             ["git", "-C", str(path), *args],  # ruff: ignore[start-process-with-partial-path] git's own PATH lookup is what we want
             capture_output=True,
             text=True,
@@ -34,7 +49,6 @@ def git(path: Path, *args: str) -> str | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return done.stdout.strip() if done.returncode == 0 else None
 
 
 def main_root(path: Path) -> Path | None:

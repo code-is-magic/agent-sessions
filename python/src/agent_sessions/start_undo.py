@@ -17,6 +17,7 @@ undo has a budget of seconds, and a second Ctrl+C ends ccs at once (`start_guard
 """
 
 import contextlib
+import re
 import time
 from collections.abc import Generator
 from dataclasses import dataclass, field, replace
@@ -33,6 +34,9 @@ STOP_GRACE = 2.0  # seconds a SIGTERMed claude gets before SIGKILL
 FIND_FOR = 2.5  # seconds a `--bg` start's session is looked for after the interrupt
 LOOK = 0.25
 LOCK_FOR = 2.0  # seconds to wait for a lock the start no longer held
+LATE_FOR = 3.0  # seconds a job stopped before it had a process may still make its worktree
+# The reason claude locks its own worktree with; the lock outlives a claude that was stopped.
+CLAUDE_LOCK = re.compile(r"claude session .+ \(pid (\d+) start .+\)")
 
 
 @dataclass
@@ -134,7 +138,9 @@ def _undo_held(
         return report
     _forget_record(ctx, ledger, stopped.job, report)
     _remove_files(ctx, ledger)
-    if alone:
+    if alone and stopped.job is not None and stopped.job.pid is None:
+        _remove_late_worktree(ctx, ledger, deadline, report)
+    elif alone:
         _remove_worktree(ctx, ledger, deadline, report)
     elif ledger.worktree is not None and ledger.worktree.path.exists():
         report.kept.append(f"worktree {ledger.worktree.path}: another ccs is starting a session")
@@ -311,8 +317,11 @@ def _remove_files(ctx: core.Context, ledger: start_guard.Ledger) -> None:
                 path.unlink(missing_ok=True)
 
 
+NO_FSMONITOR = ("-c", "core.fsmonitor=false")  # it could run a command the repo's config names
+
+
 def _git(path: Path, *args: str) -> str | None:
-    return worktrees.git(path, "-c", "core.fsmonitor=false", *args)
+    return worktrees.git(path, *NO_FSMONITOR, *args)
 
 
 def _other_use(ctx: core.Context, ledger: start_guard.Ledger, path: Path) -> str:
@@ -353,17 +362,77 @@ def _remove_worktree(
         return
     try:
         problem = _worktree_problem(ctx, ledger, made, tip)
+        locked = _lock_reason(made.path) is not None  # by a dead claude, when there is no problem
     except (CcError, OSError) as error:
-        problem = f"it could not be checked ({error})"
+        problem, locked = f"it could not be checked ({error})", False
     if problem:
         keep(f"{problem}; branch {made.branch}")
         return
-    if _git(made.root, "worktree", "remove", str(made.path)) is None:
-        keep(f"git would not remove it; branch {made.branch}")
+    if locked:
+        _git(made.root, "worktree", "unlock", str(made.path))
+    refused = worktrees.refusal(made.root, *NO_FSMONITOR, "worktree", "remove", str(made.path))
+    if refused:
+        keep(f"git would not remove it ({refused}); branch {made.branch}")
         return
     if tip is not None and _git(made.root, "update-ref", "-d", refs, tip) is None:
         r.kept.append(f"branch {made.branch} (could not be deleted)")
     r.done.append(f"removed worktree {made.path} and branch {made.branch}")
+
+
+def _lock_reason(path: Path) -> str | None:
+    """Why the worktree is locked ("" when no reason was given), None when it is not locked."""
+    admin = _git(path, "rev-parse", "--absolute-git-dir")
+    if admin is None:
+        msg = f"cannot read: git does not say where it keeps {path}"
+        raise Unreadable(msg)
+    try:
+        return (Path(admin) / "locked").read_text(encoding="utf-8", errors="replace").strip()
+    except FileNotFoundError:
+        return None
+
+
+def _lock_problem(path: Path) -> str:
+    """Why the worktree's lock must be left alone, or "": none, or a claude's that is gone.
+
+    Only a process id nothing runs under counts as gone: one that was reused keeps the worktree.
+    """
+    reason = _lock_reason(path)
+    if reason is None:
+        return ""
+    lock = CLAUDE_LOCK.fullmatch(reason)
+    if lock is None:
+        return f"it is locked ({reason or 'no reason given'})"
+    if process_tree.running(int(lock[1])):
+        return f"it is locked by a process that runs ({reason})"
+    return ""
+
+
+def _remove_late_worktree(
+    ctx: core.Context, ledger: start_guard.Ledger, deadline: float, r: Report
+) -> None:
+    """`_remove_worktree` for a job stopped before it had a process: only once claude is done."""
+    made = ledger.worktree
+    if made is None:
+        return
+    if _await_late_worktree(made.path, deadline):
+        _remove_worktree(ctx, ledger, deadline, r)
+    elif made.path.exists():
+        r.kept.append(f"worktree {made.path}: claude may still be making it; branch {made.branch}")
+
+
+def _await_late_worktree(path: Path, deadline: float) -> bool:
+    """Whether the worktree is there and its claude gone, within `LATE_FOR` seconds.
+
+    A job that was listed without a process may have been taken up by one just before the stop:
+    that claude still makes the worktree, and only then ends.
+    """
+    until = min(deadline, time.monotonic() + LATE_FOR)
+    while time.monotonic() < until:
+        with contextlib.suppress(Unreadable):  # half made
+            if path.exists() and _lock_reason(path) and not _lock_problem(path):
+                return True
+        time.sleep(LOOK)
+    return False
 
 
 def _worktree_problem(
@@ -380,5 +449,4 @@ def _worktree_problem(
     status = _git(made.path, "status", "--porcelain", "--ignored", "-uall")
     if status is None or status:
         return "it has changes, untracked or ignored files, or git could not tell"
-    other = _other_use(ctx, ledger, made.path)
-    return f"{other}" if other else ""
+    return _lock_problem(made.path) or _other_use(ctx, ledger, made.path)

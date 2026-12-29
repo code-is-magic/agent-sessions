@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -27,6 +28,7 @@ from agent_sessions import (
     sessions,
     start_guard,
     start_undo,
+    worktrees,
 )
 from agent_sessions.claude import process, tmux
 from tests import test_tmux_backend
@@ -499,12 +501,6 @@ def worktree_of(repo: Path) -> Path:
     return repo / ".claude" / "worktrees" / "wt1"
 
 
-def worktree_ready(repo: Path) -> bool:
-    """Whether `git worktree add` is done: the folder exists before its branch and index do."""
-    admin = repo / ".git" / "worktrees" / "wt1"
-    return (admin / "index").exists() and not (admin / "locked").exists()
-
-
 def cancel_in_worktree(
     ctx: core.Context,
     fake_claude: FakeClaude,
@@ -519,9 +515,11 @@ def cancel_in_worktree(
 
     def after_claude_made_it(*args: object, **kwargs: object) -> object:
         for _ in range(100):
-            if worktree_ready(repo):
+            if (fake_claude.root / "worktree.done").exists():
                 break
             time.sleep(0.1)
+        else:
+            pytest.fail("the fake claude did not finish its worktree")
         pids.append(pane_pid(fake_claude))
         before()
         return original(*args, **kwargs)  # type: ignore[arg-type] a pass-through wrapper
@@ -573,6 +571,53 @@ def test_a_worktree_with_a_file_claude_left_is_kept(
     assert "kept" in err
     assert not alive(pids[0])  # the session itself is stopped all the same
     assert UUID not in sessions.read(ctx.paths)
+
+
+@pytest.mark.parametrize(
+    "lock",
+    [
+        ("mine, keep it", "mine, keep it"),
+        ("", "no reason given"),
+        (f"claude session other (pid {os.getpid()} start now)", "a process that runs"),
+    ],
+    ids=["somebody's", "no reason", "a live claude's"],
+)
+def test_a_worktree_with_a_lock_that_is_not_a_dead_claudes_is_kept(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    lock: tuple[str, str],
+) -> None:
+    reason, said = lock
+    fake_claude.set("interactive", debug_lines=[], worktree_lock=reason)
+    cancel_in_worktree(ctx, fake_claude, repo, monkeypatch)
+    assert worktree_of(repo).exists()
+    assert "worktree-wt1" in branches(repo)
+    assert (repo / ".git" / "worktrees" / "wt1" / "locked").exists()
+    assert said in capsys.readouterr().err
+
+
+def test_the_undo_runs_no_command_from_the_repo_s_git_config(
+    ctx: core.Context, fake_claude: FakeClaude, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran = repo.parent / "fsmonitor-ran"
+    hook = repo.parent / "fsmonitor"
+    hook.write_text(f"#!/bin/sh\n: > '{ran}'\n")
+    hook.chmod(0o755)
+
+    def configure() -> None:
+        git(repo, "config", "core.fsmonitor", str(hook))
+
+    cancel_in_worktree(ctx, fake_claude, repo, monkeypatch, configure)
+    assert not worktree_of(repo).exists()
+    assert not ran.exists()
+
+
+def test_git_s_reason_is_said_when_it_refuses(repo: Path) -> None:
+    assert not worktrees.refusal(repo, "status")
+    assert "not a working tree" in worktrees.refusal(repo, "worktree", "remove", "nowhere")
 
 
 def test_a_worktree_with_a_commit_is_kept(
@@ -748,8 +793,10 @@ def test_a_signal_while_the_client_cannot_start_still_cancels(
 # --- the background mode --------------------------------------------------------------------
 
 
-def bg_cancelled(ctx: core.Context, work: Path) -> int | str | None:
-    request = core.NewRequest(dir=str(work), name="t1", detach=True, backend="bg")
+def bg_cancelled(ctx: core.Context, work: Path, worktree: str = "") -> int | str | None:
+    request = core.NewRequest(
+        dir=str(work), name="t1", detach=True, backend="bg", worktree=worktree
+    )
     with pytest.raises(SystemExit) as ended, start_undo.cancellable(ctx, attach=False):
         core.new_session(ctx, request, PACE)
     return ended.value.code
@@ -793,6 +840,68 @@ def test_a_cancel_before_claude_printed_the_id_finds_the_job_by_name_and_time(
     assert bg_cancelled(ctx, work) == 130
     assert stopped(fake_claude) == [ID]
     assert sessions.read(ctx.paths) == {}
+
+
+def listed_without_a_process(fake: FakeClaude, repo: Path) -> None:
+    """This start's job, which no process has yet; no worktree is made."""
+    armed(fake, repo)
+    job = {**fixture_json("agents_live.json")[0], "name": "t1", "cwd": str(repo.resolve())}
+    job.update(startedAt=int(time.time() * 1000) + 5000, pid=None)
+    fake.agents([job], include_all=True)
+    fake.set("bg", worktree=False)
+
+
+def test_a_worktree_claude_may_still_be_making_is_kept(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """It is there, but not locked yet when the wait is over: its claude may run."""
+    listed_without_a_process(fake_claude, repo)
+    monkeypatch.setattr(start_undo, "LATE_FOR", 0.3)
+    forget = start_undo._forget_record
+
+    def half_made(*args: object, **kwargs: object) -> None:
+        git(repo, "worktree", "add", "-q", "-b", "worktree-wt1", str(worktree_of(repo)))
+        forget(*args, **kwargs)  # type: ignore[arg-type] a pass-through wrapper
+
+    monkeypatch.setattr(start_undo, "_forget_record", half_made)
+    interrupt(monkeypatch, process.Claude, "start_background", after=True)
+    assert bg_cancelled(ctx, repo, "wt1") == 130
+    assert worktree_of(repo).exists()
+    assert "claude may still be making it" in capsys.readouterr().err
+
+
+def test_a_worktree_claude_makes_while_its_job_is_stopped_is_removed_too(
+    ctx: core.Context, fake_claude: FakeClaude, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The job was listed before any process had it: one takes it up, then ends."""
+    listed_without_a_process(fake_claude, repo)
+    maker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1)"])
+    reason = f"claude session t1 (pid {maker.pid} start now)"
+
+    def make() -> None:
+        time.sleep(0.5)
+        git(repo, "worktree", "add", "-q", "-b", "worktree-wt1", str(worktree_of(repo)))
+        git(repo, "worktree", "lock", "--reason", reason, str(worktree_of(repo)))
+        maker.wait()
+
+    late = threading.Thread(target=make)
+    forget = start_undo._forget_record
+
+    def stopped_now(*args: object, **kwargs: object) -> None:
+        late.start()
+        forget(*args, **kwargs)  # type: ignore[arg-type] a pass-through wrapper
+
+    monkeypatch.setattr(start_undo, "_forget_record", stopped_now)
+    interrupt(monkeypatch, process.Claude, "start_background", after=True)
+    assert bg_cancelled(ctx, repo, "wt1") == 130
+    late.join()
+    assert stopped(fake_claude) == [ID]
+    assert not worktree_of(repo).exists()
+    assert branches(repo) == ["main"]
 
 
 def test_when_two_jobs_fit_nothing_is_stopped(

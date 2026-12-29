@@ -249,10 +249,12 @@ def _with_interactive(data_root: Path, text: str) -> str:
 def _worktree(argv: list[str], spec: dict[str, object]) -> None:
     """`--worktree NAME`: claude makes `.claude/worktrees/NAME` (branch `worktree-NAME`) in the cwd.
 
-    An existing folder is left alone (claude reuses it). `worktree_file` in the spec names a file
-    written into a new one, as a hook or claude itself might leave one.
+    An existing folder is left alone (claude reuses it). A new one is locked for this process, as
+    claude does, and nothing unlocks it when the process ends; `worktree_lock` in the spec is
+    another reason. `worktree_file` names a file written into a new one, as a hook or claude
+    itself might leave one. `worktree` false: none is made (yet).
     """
-    if "--worktree" not in argv:
+    if "--worktree" not in argv or spec.get("worktree") is False:
         return
     name = argv[argv.index("--worktree") + 1]
     path = Path.cwd() / ".claude" / "worktrees" / name
@@ -260,6 +262,11 @@ def _worktree(argv: list[str], spec: dict[str, object]) -> None:
         return
     git = ["git", "worktree", "add", "-q", "-b", f"worktree-{name}", str(path)]
     subprocess.run(git, check=True, capture_output=True, cwd=Path.cwd())
+    reason = spec.get(
+        "worktree_lock", f"claude session {name} (pid {os.getpid()} start {time.ctime()})"
+    )
+    lock = ["git", "worktree", "lock", "--reason", str(reason), str(path)]
+    subprocess.run(lock, check=True, capture_output=True, cwd=Path.cwd())
     extra = spec.get("worktree_file")
     if isinstance(extra, str):
         publish(path / extra, "left by claude\n")
@@ -274,6 +281,7 @@ def _interactive(root: Path, data_root: Path, argv: list[str]) -> None:
     uuid = argv[1]
     spec = _spec(root, "interactive")
     _worktree(argv, spec)
+    (root / "worktree.done").touch()
     lines = spec.get("debug_lines")
     if "--debug-file" in argv and isinstance(lines, list):
         now = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
@@ -448,6 +456,7 @@ def _background(root: Path, data_root: Path, argv: list[str]) -> None:
     """`--bg`: what `stop` made gone comes back; `bg.json`'s debug lines go to the debug file."""
     spec = _spec(root, "bg")
     _worktree(argv, spec)
+    (root / "worktree.done").touch()
     if spec.get("rc", 0) == 0:
         _revive(root)
     (root / "bg.started").touch()
