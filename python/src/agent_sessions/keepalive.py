@@ -16,8 +16,9 @@ import fcntl
 import json
 import os
 import time
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +31,13 @@ from agent_sessions.errors import CcError
 LOCK_WAIT = 30.0  # seconds a lifecycle action waits for another holder before giving up
 # A slow background start holds the creation and crew locks for half a minute: room for a few.
 CREATION_WAIT = 120.0
+CREATION = "create"  # the creation lock's name for a keeper; a session lock's is its uuid
+# Asked when an exception leaves a lifecycle lock: (the exception, the lock's name, what releases
+# it) -> whether it is kept. A cancelled start keeps its locks for the undo (`start_guard`), so
+# nobody else starts the conversation between the two.
+KEEPER: ContextVar[Callable[[BaseException, str, Callable[[], None]], bool] | None] = ContextVar(
+    "lock_keeper", default=None
+)
 
 
 @dataclass(frozen=True)
@@ -214,7 +222,7 @@ def set_paused(paths: Paths, key: str, *, paused: bool) -> None:
 
 
 @contextmanager
-def _flock(path: Path, *, wait: float, what: str) -> Generator[None]:
+def _flock(path: Path, *, wait: float, what: str, keep: str = "") -> Generator[None]:
     handle = None
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -228,6 +236,7 @@ def _flock(path: Path, *, wait: float, what: str) -> Generator[None]:
         msg = f"cannot access {what} lock {path}: {error}; repair permissions and retry"
         raise CcError(msg) from error
     deadline = time.monotonic() + wait
+    kept = False  # the keeper releases it
     try:
         while True:
             try:
@@ -241,9 +250,15 @@ def _flock(path: Path, *, wait: float, what: str) -> Generator[None]:
             except OSError as error:
                 msg = f"cannot acquire {what} lock {path}: {error}; repair permissions and retry"
                 raise CcError(msg) from error
-        yield
+        try:
+            yield
+        except BaseException as error:
+            keeper = KEEPER.get()
+            kept = bool(keep) and keeper is not None and keeper(error, keep, handle.close)
+            raise
     finally:
-        handle.close()  # closing releases the flock
+        if not kept:
+            handle.close()  # closing releases the flock
 
 
 @contextmanager
@@ -251,7 +266,9 @@ def session_lock(paths: Paths, session_id: str, *, wait: float = LOCK_WAIT) -> G
     """The lifecycle lock of one conversation, by its uuid (issue #13 §4). Not re-entrant."""
     name = session_id or "unknown"
     try:
-        with _flock(paths.state_dir / "locks" / f"{name}.lock", wait=wait, what=f"session {name}"):
+        with _flock(
+            paths.state_dir / "locks" / f"{name}.lock", wait=wait, what=f"session {name}", keep=name
+        ):
             yield
     finally:
         tab.invalidate(paths.home)  # whatever it did (stop, resume, send...), the next Tab lists
@@ -270,7 +287,12 @@ def crew_lifecycle_lock(paths: Paths, *, wait: float = CREATION_WAIT) -> Generat
 def creation_lock(paths: Paths, *, wait: float = CREATION_WAIT) -> Generator[None]:
     """Held while a new session's name is picked and it starts, so two get different names."""
     try:
-        with _flock(paths.state_dir / "locks" / "create.lock", wait=wait, what="session creation"):
+        with _flock(
+            paths.state_dir / "locks" / "create.lock",
+            wait=wait,
+            what="session creation",
+            keep=CREATION,
+        ):
             yield
     finally:
         tab.invalidate(paths.home)  # a new session: the next Tab lists
