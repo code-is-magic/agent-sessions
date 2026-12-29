@@ -862,6 +862,7 @@ def test_a_directory_after_the_shims_options_is_new_there() -> None:
     for before in (CC1, [*CC1, "-w", "tree"], ["-wtree"], ["--worktree=tree"]):
         assert cli.rewrite_argv([*before, "~/x"], cli.COMMANDS) == [*before, "new", "~/x"]
         assert cli.rewrite_argv([*before, "ls"], cli.COMMANDS) == [*before, "ls"]
+    assert cli.rewrite_argv(["-w", "-d", "~/x"], cli.COMMANDS) == ["-w", "-d", "new", "~/x"]
 
 
 def test_an_alias_that_names_a_command_is_that_command() -> None:

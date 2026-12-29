@@ -132,7 +132,7 @@ def plan(work_dir: Path, wanted: str, session_name: str) -> Plan:
     Auto: a worktree when `work_dir` is in a git repo and not already in a claude worktree. Asked
     for with `-w`, there is always one: where git cannot make it, claude says why.
     """
-    if wanted == NEVER:
+    if wanted in {"", NEVER}:
         return Plan("", None, 'off (--no-worktree or [new] worktree = "never")')
     # Claude creates the worktree in the checkout it is launched from (a linked one's own top).
     top = checkout_root(work_dir)

@@ -113,6 +113,7 @@ def test_plan_outside_a_repo_never_and_inside_a_worktree_are_none(
     plain.mkdir()
     assert worktrees.plan(plain, worktrees.AUTO, "x").name == ""
     assert worktrees.plan(repo, worktrees.NEVER, "x").name == ""
+    assert worktrees.plan(repo, "", "x").name == ""
     inside = add_worktree(repo, "busy")
     plan = worktrees.plan(inside, worktrees.AUTO, "x")
     assert plan.name == ""
