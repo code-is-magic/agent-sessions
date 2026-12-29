@@ -499,6 +499,12 @@ def worktree_of(repo: Path) -> Path:
     return repo / ".claude" / "worktrees" / "wt1"
 
 
+def worktree_ready(repo: Path) -> bool:
+    """Whether `git worktree add` is done: the folder exists before its branch and index do."""
+    admin = repo / ".git" / "worktrees" / "wt1"
+    return (admin / "index").exists() and not (admin / "locked").exists()
+
+
 def cancel_in_worktree(
     ctx: core.Context,
     fake_claude: FakeClaude,
@@ -513,7 +519,7 @@ def cancel_in_worktree(
 
     def after_claude_made_it(*args: object, **kwargs: object) -> object:
         for _ in range(100):
-            if worktree_of(repo).exists():
+            if worktree_ready(repo):
                 break
             time.sleep(0.1)
         pids.append(pane_pid(fake_claude))
