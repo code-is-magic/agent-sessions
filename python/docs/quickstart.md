@@ -45,7 +45,7 @@ starts one without attaching.
 In a git repository each session gets **its own git worktree**, `.claude/worktrees/<name>` on a
 fresh branch, so two sessions in one repo never edit the same files. `ccs list` still shows the
 repo's name. `--no-worktree` runs in the folder itself; `[new] worktree = "never"` in the config
-makes that the default. Worktrees stay when their session ends: `ccs doctor` lists them.
+makes that the default, and `-w` then asks for a worktree. Worktrees stay when their session ends: `ccs doctor` lists them.
 
 Press **Ctrl+Z** to detach: the session keeps working and you land on the shell (a tmux session also takes **prefix+d**). **Shift+Ctrl+Z**, or **Ctrl+\\** if your terminal cannot report Shift, detaches to ccs's agents view from a tmux session; from a background session run `ccs` to open it:
 pick another session with **enter**, or press **q** or **esc** to get back to the shell.

@@ -15,7 +15,16 @@ import typer
 from typer.core import TyperGroup, TyperOption
 from typer.testing import CliRunner
 
-from agent_sessions import account_ops, aliases, cli, core, picker, root_options, sessions
+from agent_sessions import (
+    account_ops,
+    aliases,
+    cli,
+    core,
+    picker,
+    root_options,
+    sessions,
+    worktrees,
+)
 from agent_sessions.claude import tmux
 from agent_sessions.crew import mailbox
 from agent_sessions.errors import CcError
@@ -27,6 +36,7 @@ from tests.test_core_new import FAST, arm, record
 
 runner = CliRunner()
 CC1 = ["--account", "sub1"]  # what the cc1 shim puts first
+BARE = worktrees.FROM_SESSION
 ONE = "00000000-0000-4000-8000-000000000901"
 TWO = "00000000-0000-4000-8000-000000000902"
 KEEPALIVE = """
@@ -516,6 +526,23 @@ def requests(monkeypatch: pytest.MonkeyPatch) -> list[core.NewRequest]:
         ([], None, None, ""),
         (["-n", "a", "new", "--account", "sub2"], "sub2", None, "a"),
         (["new", "-w", "b"], None, "b", ""),
+        # `-w` without a name (issue #330): last, or before another option.
+        (["new", "-w"], None, BARE, ""),
+        (["new", "--worktree"], None, BARE, ""),
+        (["new", "-w", "-n", "a"], None, BARE, "a"),
+        (["new", "--worktree", "--name", "a"], None, BARE, "a"),
+        (["new", "-n", "a", "-w"], None, BARE, "a"),
+        (["new", ".", "hello", "-w"], None, BARE, ""),
+        (["new", "-dw"], None, BARE, ""),
+        (["new", "-w", "--", "--add-dir", "/x"], None, BARE, ""),
+        (["new", "-n", "-w"], None, None, "-w"),  # the name is "-w"
+        ([*CC1, "-w"], "sub1", BARE, ""),
+        ([*CC1, "--worktree"], "sub1", BARE, ""),
+        (["-w", *CC1, "-n", "a"], "sub1", BARE, "a"),
+        ([*CC1, "-n", "a", "-w"], "sub1", BARE, "a"),
+        (["-w", "-d", "new"], None, BARE, ""),
+        (["-w", "b", "new", "-w"], None, BARE, ""),
+        (["--worktree=new"], None, "new", ""),
     ],
 )
 def test_what_new_is_asked_for(
@@ -578,6 +605,22 @@ def test_the_pickers_new_runs_on_the_account_shown(
 def test_news_own_pool_wins(multi: core.Context, requests: list[core.NewRequest]) -> None:
     runner.invoke(cli.app, [*CC1, "new", "--pool", "subs"])
     assert (requests[0].account, requests[0].pool) == (None, "subs")
+    del multi
+
+
+def test_a_word_after_w_that_reads_two_ways_is_refused(
+    multi: core.Context, requests: list[core.NewRequest]
+) -> None:
+    for option in ("-w", "--worktree"):
+        both = runner.invoke(cli.app, [option, "new"])
+        assert both.exit_code == 2
+        assert "ccs new -w" in both.output
+    for folder in ("/code/x", "~/x", ".", "../x"):
+        for argv in (["-w", folder], ["new", "-w", folder]):
+            refused = runner.invoke(cli.app, argv)
+            assert refused.exit_code == 2, argv
+            assert "put it before -w" in " ".join(refused.output.replace("│", " ").split()), argv
+    assert requests == []
     del multi
 
 
@@ -802,6 +845,9 @@ def test_the_scanned_options_are_the_callbacks() -> None:
         ([*CC1, "--", "list"], 3, "sub1"),
         ([*CC1, "--account", "sub2", "ls"], 4, "sub2"),
         (["--account"], 1, ""),
+        (["-w"], 1, ""),
+        (["-w", *CC1, "ls"], 3, "sub1"),  # no name: the next option is read as one
+        (["-dw", "--no-worktree", "ls"], 2, ""),
         (["list", "--account", "sub1"], 0, ""),
     ],
 )

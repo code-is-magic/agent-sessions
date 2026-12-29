@@ -217,7 +217,8 @@ def new_session(
 
     In a git repository the session runs in its own git worktree (`.claude/worktrees/<name>`,
     on a fresh branch) unless `[new] worktree = "never"`. `worktree` overrides that: `"auto"`,
-    `"never"` or a name for the worktree ("" or left out: the config decides).
+    `"never"` or a name for the worktree ("" or left out: the config decides). A name given there
+    is the session's too when `name` is left out.
 
     `backend` is `"bg"` (the default, whatever `[new] backend` says: a session started from the
     phone is driven from the phone, with `claude logs` and respawn) or `"tmux"` (cc's tmux server,
