@@ -208,7 +208,8 @@ what was undone; the exit status is 130 for Ctrl+C (129 and 143 for the others).
 - The session this command started is stopped, and the process is waited for. Only what this
   command made is touched: the conversation id it minted, the pane it started (by its tag), the
   background job whose id claude printed (or, when the interrupt came first, the one job that has
-  its name, folder and a start time after the command began; two fits stop nothing).
+  its name, folder and a start time after the command began; two fits stop nothing). No other ccs
+  or supervisor can start the same conversation until the undo is over.
 - Its record, launch files and debug file are removed. A resumed conversation goes back to stopped
   with its record as it was; nothing of it is deleted.
 - A worktree and branch this command made (neither existed before) are removed with plain
@@ -222,7 +223,8 @@ what was undone; the exit status is 130 for Ctrl+C (129 and 143 for the others).
 
 If ccs is killed outright (`kill -9`), the record keeps a mark that the start is waiting for you;
 `ccs doctor` lists such a session (running, nobody attached, no message) with the command that
-stops it. It stops nothing itself. The agents view's own starts are not covered yet.
+stops it. It stops nothing itself. The agents view's own starts are not covered yet, nor is
+an adopt picked in the list: it has already stopped a process that no undo could bring back.
 
 ### A git worktree per session
 

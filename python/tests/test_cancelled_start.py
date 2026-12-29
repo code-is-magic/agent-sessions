@@ -18,7 +18,16 @@ from pathlib import Path
 
 import pytest
 
-from agent_sessions import cli, core, foreground, sessions, start_guard, start_undo
+from agent_sessions import (
+    cli,
+    core,
+    foreground,
+    keepalive,
+    picker,
+    sessions,
+    start_guard,
+    start_undo,
+)
 from agent_sessions.claude import process, tmux
 from tests import test_tmux_backend
 from tests.conftest import FakeClaude, fixture_json
@@ -277,6 +286,136 @@ def test_a_pane_it_cannot_show_it_made_is_kept(
     assert "kept" in err
 
 
+def locked(ctx: core.Context, name: str) -> bool:
+    """Whether another ccs would have to wait for the lifecycle lock `name` now."""
+    lock = (
+        keepalive.creation_lock(ctx.paths, wait=0)
+        if name == keepalive.CREATION
+        else keepalive.session_lock(ctx.paths, name, wait=0)
+    )
+    try:
+        with lock:
+            return False
+    except core.CcError:
+        return True
+
+
+@pytest.mark.parametrize(
+    "step",
+    ["after the record, before the pane", "while waiting for the phone link"],
+    ids=["its locks are handed over", "its locks were released"],
+)
+def test_nobody_can_start_the_conversation_while_it_is_undone(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    agents: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
+) -> None:
+    stopped_session(ctx, fake_claude, agents)
+    seen: list[bool] = []
+    unwound: list[bool] = []
+    stop, undo = start_undo._stop_tmux, start_undo.undo
+
+    def undo_seen(*args: object, **kwargs: object) -> object:
+        unwound.append(locked(ctx, UUID))
+        return undo(*args, **kwargs)  # type: ignore[arg-type] a pass-through wrapper
+
+    def stop_seen(*args: object, **kwargs: object) -> object:
+        seen.append(locked(ctx, UUID))
+        return stop(*args, **kwargs)  # type: ignore[arg-type] a pass-through wrapper
+
+    monkeypatch.setattr(start_undo, "undo", undo_seen)
+    monkeypatch.setattr(start_undo, "_stop_tmux", stop_seen)
+    owner, name, after = STEPS[step]
+    interrupt(monkeypatch, owner, name, after=after)
+    with pytest.raises(SystemExit), start_undo.cancellable(ctx, attach=False):
+        core.resume_session(ctx, "t1", detach=True, pacing=PACE)
+    assert seen == [True]
+    assert unwound == [step == "after the record, before the pane"]  # no gap before the undo
+    assert not locked(ctx, UUID)
+    assert not locked(ctx, keepalive.CREATION)
+
+
+def test_a_cancel_while_waiting_for_a_lock_does_not_count_as_holding_it(
+    ctx: core.Context, fake_claude: FakeClaude, agents: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = start_guard.Ledger(attach=False)
+    monkeypatch.setattr(keepalive.time, "sleep", lambda _: signal_self())
+    with keepalive.creation_lock(ctx.paths):
+        handlers, token = start_guard.install(ledger)
+        try:
+            with pytest.raises(start_guard.Cancelled), keepalive.creation_lock(ctx.paths):
+                pass
+        finally:
+            start_guard.uninstall(handlers, token)
+        assert ledger.locks == {}
+    del fake_claude, agents
+
+
+def test_a_pane_somebody_else_resumed_it_in_is_kept(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    agents: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The same conversation and tag, but not the pane this start made: another ccs's resume."""
+    interrupt(monkeypatch, core, "_wait_for_rc")
+    monkeypatch.setattr(start_guard, "note_pane_made", _note_another_pane)
+    assert cancelled(ctx, agents) == 130
+    assert alive(pane_pid(fake_claude))
+    assert UUID in sessions.read(ctx.paths)
+    assert "cannot show it made" in capsys.readouterr().err
+
+
+def _note_another_pane(_pane: str) -> None:
+    ledger = start_guard.current()
+    assert ledger is not None
+    ledger.pane = "%999"
+
+
+def test_the_record_of_a_conversation_that_runs_again_is_kept(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    agents: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    before = stopped_session(ctx, fake_claude, agents)
+    interrupt(monkeypatch, core, "_wait_for_rc")
+    stop = start_undo._stop_tmux
+
+    def stop_then_runs(*args: object, **kwargs: object) -> object:
+        done = stop(*args, **kwargs)  # type: ignore[arg-type] a pass-through wrapper
+        running = core.Observed(UUID, core.Where.BG)
+        monkeypatch.setattr(core, "observe", lambda *_a, **_k: running)
+        return done
+
+    monkeypatch.setattr(start_undo, "_stop_tmux", stop_then_runs)
+    with pytest.raises(SystemExit), start_undo.cancellable(ctx, attach=True):
+        core.resume_session(ctx, "t1", detach=False, pacing=PACE)
+    assert sessions.read(ctx.paths)[UUID] != before  # what the start wrote is still there
+    assert "it runs (bg)" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("verb", "guarded"), [("adopt", False), ("resume", True)])
+def test_an_adopt_from_the_picker_is_not_cancellable(
+    ctx: core.Context, monkeypatch: pytest.MonkeyPatch, verb: str, *, guarded: bool
+) -> None:
+    """Adopt stops a process this command did not start: the undo could not give it back."""
+    seen: list[bool] = []
+
+    def act(*_args: object) -> None:
+        seen.append(start_guard.current() is not None)
+
+    monkeypatch.setattr(picker, "pick", lambda *_a, **_k: picker.Pick("enter", UUID, verb))
+    monkeypatch.setattr(cli, "_act_on_pick", act)
+    nobody = cli.identity.Caller(None, "cli", "env")
+    cli._picked(ctx, core.list_sessions(ctx), "fzf", picker.Scope(), nobody)
+    assert seen == [guarded]
+
+
 def test_a_slow_phone_link_is_not_a_cancel(
     ctx: core.Context, fake_claude: FakeClaude, agents: Path
 ) -> None:
@@ -464,6 +603,55 @@ def test_a_worktree_and_branch_that_existed_are_never_removed(
     cancel_in_worktree(ctx, fake_claude, repo, monkeypatch)
     assert worktree_of(repo).exists()
     assert "worktree-wt1" in branches(repo)
+
+
+@pytest.mark.parametrize("claude_ran", [True, False])
+def test_a_worktree_somebody_makes_while_the_start_is_planned_is_never_removed(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    claude_ran: bool,
+) -> None:
+    """It was not there when the launch was planned, and is untouched: still not this start's."""
+    pin = core._pin_trust
+
+    def another_makes_it(*args: object, **kwargs: object) -> object:
+        git(repo, "worktree", "add", "-q", "-b", "worktree-wt1", str(worktree_of(repo)))
+        if not claude_ran:
+            signal_self()
+        return pin(*args, **kwargs)  # type: ignore[arg-type] a pass-through wrapper
+
+    monkeypatch.setattr(core, "_pin_trust", another_makes_it)
+    if claude_ran:
+        cancel_in_worktree(ctx, fake_claude, repo, monkeypatch)
+    else:
+        assert cancelled(ctx, repo, worktree="wt1") == 130
+    assert worktree_of(repo).exists()
+    assert "worktree-wt1" in branches(repo)
+
+
+def test_a_worktree_is_kept_while_another_ccs_starts_a_session(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """It may be about to run in this very worktree, with nothing to show for it yet."""
+    monkeypatch.setattr(start_undo, "LOCK_FOR", 0.1)
+    undo = start_undo.undo
+
+    def beside_another(*args: object, **kwargs: object) -> object:
+        with keepalive.creation_lock(ctx.paths):
+            return undo(*args, **kwargs)  # type: ignore[arg-type] a pass-through wrapper
+
+    monkeypatch.setattr(start_undo, "undo", beside_another)
+    pids = cancel_in_worktree(ctx, fake_claude, repo, monkeypatch)
+    assert worktree_of(repo).exists()
+    assert "another ccs is starting a session" in capsys.readouterr().err
+    assert not alive(pids[0])  # its own session is stopped all the same
 
 
 def test_the_worktree_is_looked_at_only_after_the_process_is_gone(

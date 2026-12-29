@@ -7,6 +7,10 @@ proven its own (the conversation id it minted, the pane it started with that tag
 with its start time, the job id claude printed, the worktree and branch that did not exist before).
 Where that cannot be proven, the thing is kept and the report says where it is and how to stop it.
 
+The undo holds the conversation's lifecycle lock (and the creation lock, for a worktree) from the
+interrupt on: those the start held are handed over, never released in between, so no other ccs or
+supervisor can start the same conversation, or a session in the same worktree, under its hands.
+
 The order is fixed: stop the process first and wait until it is gone, then the record, the launch
 files and last the worktree, which claude itself may be making until its process is gone. The whole
 undo has a budget of seconds, and a second Ctrl+C ends ccs at once (`start_guard`).
@@ -18,7 +22,7 @@ from collections.abc import Generator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from agent_sessions import core, sessions, start_guard, worktrees
+from agent_sessions import core, keepalive, sessions, start_guard, worktrees
 from agent_sessions.claude import process_tree, tmux
 from agent_sessions.claude.state import Session
 from agent_sessions.errors import CcError
@@ -28,6 +32,7 @@ UNDO_BUDGET = 8.0  # seconds, then what is left is said
 STOP_GRACE = 2.0  # seconds a SIGTERMed claude gets before SIGKILL
 FIND_FOR = 2.5  # seconds a `--bg` start's session is looked for after the interrupt
 LOOK = 0.25
+LOCK_FOR = 2.0  # seconds to wait for a lock the start no longer held
 
 
 @dataclass
@@ -86,7 +91,9 @@ def _undo_and_say(ctx: core.Context, ledger: start_guard.Ledger) -> None:
     # SIGPIPE-free writes, a second Ctrl+C handled by the ledger's handler: nothing here may end it
     deadline = time.monotonic() + UNDO_BUDGET
     try:
-        report = undo(ctx, ledger, deadline)
+        with contextlib.ExitStack() as held:
+            held.callback(ledger.unlock)
+            report = undo(ctx, ledger, deadline)
     except Exception as error:  # ruff: ignore[blind-except] the undo is the last resort
         report = Report(kept=[f"the undo failed ({error}); stop it with: {ledger.stop_hint()}"])
     for line in report.lines():
@@ -95,16 +102,42 @@ def _undo_and_say(ctx: core.Context, ledger: start_guard.Ledger) -> None:
 
 def undo(ctx: core.Context, ledger: start_guard.Ledger, deadline: float) -> Report:
     """Undo what `ledger` names; what could not be proven this start's own is kept and said."""
-    report = Report()
     if not ledger.started_anything():
-        return report
+        return Report()
+    with contextlib.ExitStack() as held:
+        return _undo_held(ctx, ledger, deadline, held)
+
+
+def _undo_held(
+    ctx: core.Context, ledger: start_guard.Ledger, deadline: float, held: contextlib.ExitStack
+) -> Report:
+    """`undo`, taking the locks the start did not hand over: creation, then the conversation's."""
+    report = Report()
+    alone = True  # nobody else can start a session in the worktree meanwhile
+    if ledger.worktree is not None and keepalive.CREATION not in ledger.locks:
+        try:
+            held.enter_context(keepalive.creation_lock(ctx.paths, wait=LOCK_FOR))
+        except CcError:
+            alone = False
+    if ledger.uuid and ledger.uuid not in ledger.locks:
+        try:
+            held.enter_context(keepalive.session_lock(ctx.paths, ledger.uuid, wait=LOCK_FOR))
+        except CcError:
+            report.kept.append(
+                f"another ccs is working on it; if it still runs, stop it with: "
+                f"{ledger.stop_hint()}"
+            )
+            return report
     stopped = _stop(ctx, ledger, deadline, report)
     if not stopped.gone:
         report.kept.append(f"it may still be running; stop it with: {ledger.stop_hint()}")
         return report
     _forget_record(ctx, ledger, stopped.job, report)
     _remove_files(ctx, ledger)
-    _remove_worktree(ctx, ledger, deadline, report)
+    if alone:
+        _remove_worktree(ctx, ledger, deadline, report)
+    elif ledger.worktree is not None and ledger.worktree.path.exists():
+        report.kept.append(f"worktree {ledger.worktree.path}: another ccs is starting a session")
     return report
 
 
@@ -139,7 +172,7 @@ def _stop_tmux(ctx: core.Context, ledger: start_guard.Ledger, deadline: float, r
     server = core.agents_server(ctx)
     session = tmux.session_name(ledger.uuid)
     panes = [p for p in server.session_panes(session) if p.id not in ledger.panes_before]
-    mine = [p for p in panes if p.uuid == ledger.uuid]
+    mine = [p for p in panes if p.uuid == ledger.uuid and ledger.pane in {"", p.id}]
     if len(mine) != len(panes):
         r.kept.append(f"a pane of {session} that this start cannot show it made")
         return False
@@ -251,6 +284,11 @@ def _forget_record(
         sessions.update(ctx.paths, uuid, lambda _: None)
         r.done.append("removed its record")
         return
+    now = core.observe(ctx, uuid, ctx.account(ledger.account))
+    if now.where is not core.Where.STOPPED or now.problem:
+        why = now.problem or now.why or f"it runs ({now.where.value})"
+        r.kept.append(f"the record of {uuid}: {why}")
+        return
     if not ledger.prior_known:
         r.kept.append(f"the record of {uuid} (it could not be read before the start)")
         return
@@ -300,8 +338,8 @@ def _remove_worktree(
 ) -> None:
     """Remove the worktree and branch this start made, if untouched; else keep them and say so."""
     made = ledger.worktree
-    if made is None:
-        return
+    if made is None or not (ledger.pane_tried or ledger.bg_tried):
+        return  # there before, or claude was never asked to make it: what is there is not ours
     refs = f"refs/heads/{made.branch}"
     tip = _git(made.root, "rev-parse", "--verify", "--quiet", refs)
     if not made.path.exists() and tip is None:

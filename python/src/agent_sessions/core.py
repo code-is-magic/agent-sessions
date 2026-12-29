@@ -3187,6 +3187,7 @@ def _launch(
         return _launch_tmux(ctx, launch, notes, pacing, seen)
     claude = ctx.claude_for(launch.account)
     since = time.time()
+    _recheck_worktree(launch)
     start_guard.note_bg_asked()
     output = claude.start_background(args, launch.work_dir)
     printed = BACKGROUNDED_RE.search(output.stdout)
@@ -3251,6 +3252,15 @@ def _worktree_made(work_dir: Path, name: str) -> start_guard.Made | None:
     if path.exists() or path.is_symlink() or exists is not None:
         return None  # it was there before: never this start's to remove
     return start_guard.Made(root, path, branch)
+
+
+def _recheck_worktree(launch: Launch) -> None:
+    """Just before claude is asked to make the worktree: is it still not there?"""
+    ledger = start_guard.current()
+    if ledger is None or ledger.worktree is None:
+        return
+    if _worktree_made(launch.work_dir, launch.worktree) is None:
+        start_guard.note_worktree_exists()
 
 
 def _note_record(ctx: Context, uuid: str) -> None:
@@ -3529,11 +3539,13 @@ def _launch_tmux(
     )
     _note_record(ctx, uuid)
     sessions.commit(ctx.paths, uuid, seen_record, keep_argv=resuming, preserve_stop=True)
+    _recheck_worktree(launch)
     start_guard.note_pane(frozenset(p.id for p in server.session_panes(name)))
     try:
         pane = server.start(
             name, launch.work_dir, wrapper, uuid=uuid, account=account.name if account else ""
         )
+        start_guard.note_pane_made(pane)
     except CcError:
         if not resuming:  # no pane, no claude: nothing to manage
             sessions.update(ctx.paths, uuid, lambda _: None)

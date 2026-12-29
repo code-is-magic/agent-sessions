@@ -4,6 +4,7 @@
 (attach, `ccs claude`) exec `claude` and need a terminal; everything else prints and exits.
 """
 
+import contextlib
 import json
 import os
 import shlex
@@ -1252,7 +1253,13 @@ def _picked(
         )
     if picked is None:
         return
-    with start_undo.cancellable(ctx, attach=True):
+    # Adopt first stops a process this command did not start: no undo could give that back.
+    guard = (
+        contextlib.nullcontext()
+        if picked.verb == "adopt"
+        else start_undo.cancellable(ctx, attach=True)
+    )
+    with guard:
         with _reporting():
             done = _act_on_pick(ctx, listing, picked)
         if isinstance(done, core.AttachTarget):

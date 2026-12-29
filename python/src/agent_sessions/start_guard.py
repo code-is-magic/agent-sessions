@@ -30,6 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
 
+from agent_sessions import keepalive
 from agent_sessions.claude.state import Session
 from agent_sessions.sessions import Record
 
@@ -82,12 +83,26 @@ class Ledger:
     prior: Record | None = None  # the record before this command, for a resume
     panes_before: frozenset[str] = frozenset()  # a resume: the dead panes already there
     pane_tried: bool = False
+    pane: str = ""  # the pane tmux made, once it said so
     files: list[Path] = field(default_factory=list)
     bg_tried: bool = False  # `claude --bg` may have started a job
     job_id: str = ""  # the id claude printed
     jobs_before: frozenset[str] = frozenset()  # a resume: the jobs of the conversation already
     worktree: Made | None = None
     cleared: Callable[[], None] = lambda: None  # takes the mark out of the record
+    locks: dict[str, Callable[[], None]] = field(default_factory=dict)  # held on, by name
+
+    def keep_lock(self, error: BaseException, name: str, release: Callable[[], None]) -> bool:
+        """A cancel leaves a lifecycle lock (`keepalive.KEEPER`): it stays held for the undo."""
+        if not isinstance(error, Cancelled):
+            return False
+        self.locks[name] = release
+        return True
+
+    def unlock(self) -> None:
+        """The undo is over: release what the start had locked."""
+        while self.locks:
+            self.locks.popitem()[1]()
 
     def stop_hint(self) -> str:
         """The command that stops what this start may have left running."""
@@ -129,6 +144,14 @@ def _hurry(ledger: Ledger) -> None:
     leave(EXIT_HURRIED)
 
 
+type Handler = Callable[[int, FrameType | None], object] | int | None
+
+
+def _settable(old: Handler) -> Callable[[int, FrameType | None], object] | int:
+    """What `getsignal` gave, for `signal`: None (a handler not from Python) cannot be set back."""
+    return signal.SIG_DFL if old is None else old
+
+
 class Handlers:
     """The signal handlers of one guarded command; `restore` puts the old ones back."""
 
@@ -142,13 +165,13 @@ class Handlers:
 
     def restore(self) -> None:
         for sig, old in self.original.items():
-            signal.signal(sig, old)
+            signal.signal(sig, _settable(old))
 
     def handle(self, signum: int, frame: FrameType | None) -> None:
         ledger = self.ledger
         if ledger.phase is Phase.DONE:  # not ours any more: what was there before decides
             old = self.original[signal.Signals(signum)]
-            signal.signal(signum, old)
+            signal.signal(signum, _settable(old))
             if callable(old):
                 old(signum, frame)
             else:
@@ -168,12 +191,14 @@ class Handlers:
 
 def install(ledger: Ledger) -> tuple[Handlers, contextvars.Token[Ledger | None]]:
     handlers = Handlers(ledger)
+    keepalive.KEEPER.set(ledger.keep_lock)
     handlers.install()
     return handlers, _current.set(ledger)
 
 
 def uninstall(handlers: Handlers, token: contextvars.Token[Ledger | None]) -> None:
     handlers.restore()
+    keepalive.KEEPER.set(None)
     _current.reset(token)
 
 
@@ -292,6 +317,19 @@ def note_pane(dead_before: frozenset[str]) -> None:
     ledger = current()
     if ledger is not None:
         ledger.pane_tried, ledger.panes_before = True, dead_before
+
+
+def note_pane_made(pane: str) -> None:
+    ledger = current()
+    if ledger is not None:
+        ledger.pane = pane
+
+
+def note_worktree_exists() -> None:
+    """Somebody else made the worktree or its branch since the launch was planned: not ours."""
+    ledger = current()
+    if ledger is not None:
+        ledger.worktree = None
 
 
 def note_bg_asked() -> None:
