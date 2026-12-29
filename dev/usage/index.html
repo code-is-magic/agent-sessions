@@ -1195,7 +1195,7 @@ either place, are an error. <code>--account</code> there works with every comman
 <tbody>
 <tr>
 <td><code>-n</code>, <code>--name</code></td>
-<td>Session name. Default <code>&lt;dir&gt;-&lt;HHMM&gt;</code>.</td>
+<td>Session name. Default: the NAME given to <code>-w</code>, else <code>&lt;dir&gt;-&lt;HHMM&gt;</code>.</td>
 </tr>
 <tr>
 <td><code>-d</code>, <code>--detach</code></td>
@@ -1206,8 +1206,8 @@ either place, are an error. <code>--account</code> there works with every comman
 <td>Create DIR if it is missing.</td>
 </tr>
 <tr>
-<td><code>-w</code>, <code>--worktree NAME</code></td>
-<td>Name the session's git worktree (<code>claude --worktree NAME</code>). See <a href="#a-git-worktree-per-session">Worktrees</a>.</td>
+<td><code>-w</code>, <code>--worktree [NAME]</code></td>
+<td>Run in a git worktree: NAME, or one named after the session. See <a href="#a-git-worktree-per-session">Worktrees</a>.</td>
 </tr>
 <tr>
 <td><code>--no-worktree</code></td>
@@ -1328,12 +1328,60 @@ that worktree or branch already exists, <code>-2</code>, <code>-3</code>… is a
 <ul>
 <li><strong>Not in a repo, a repo with no commit yet (git cannot branch it), or already in a worktree</strong>
   under <code>.claude/worktrees/</code>: the session runs in the folder itself, as before.</li>
-<li><strong><code>-w NAME</code></strong> names the worktree (any name but <code>auto</code> and <code>never</code>); <strong><code>--no-worktree</code></strong> turns it off for one launch;
-  <strong><code>[new] worktree = "never"</code></strong> turns it off everywhere (the default is <code>"auto"</code>).</li>
+<li><strong><code>--no-worktree</code></strong> turns it off for one launch; <strong><code>[new] worktree = "never"</code></strong> turns it off
+  everywhere (the default is <code>"auto"</code>).</li>
+<li><strong><code>-w</code></strong> asks for a worktree whatever the config says, also from inside another worktree.</li>
+<li><strong><code>-n</code> and <code>-w</code> fill in for each other:</strong></li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Options</th>
+<th>Session name</th>
+<th>Worktree</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>none</td>
+<td><code>&lt;dir&gt;-&lt;HHMM&gt;</code></td>
+<td>if <code>[new] worktree</code> says so, named after the session</td>
+</tr>
+<tr>
+<td><code>-n fix</code></td>
+<td><code>fix</code></td>
+<td>if <code>[new] worktree</code> says so, named after the session</td>
+</tr>
+<tr>
+<td><code>-n fix -w</code></td>
+<td><code>fix</code></td>
+<td><code>fix</code></td>
+</tr>
+<tr>
+<td><code>-w</code></td>
+<td><code>&lt;dir&gt;-&lt;HHMM&gt;</code></td>
+<td>named after the session</td>
+</tr>
+<tr>
+<td><code>-n fix -w tree</code></td>
+<td><code>fix</code></td>
+<td><code>tree</code></td>
+</tr>
+<tr>
+<td><code>-w tree</code></td>
+<td><code>tree</code></td>
+<td><code>tree</code></td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>The word after <code>-w</code> is always its name</strong>, unless it is another option: a folder goes before it
+  (<code>ccs new ~/code/my-repo -w</code>, <code>ccs -w -d ~/code/my-repo</code>). <code>ccs -w new</code> is refused, as it reads
+  both ways: use <code>ccs new -w</code>. A name given to <code>-w</code> is used as it is (any but <code>auto</code> and <code>never</code>).</li>
 <li><strong>Never for</strong> keepalive sessions (the supervisor's fresh starts), <code>adopt</code> and <code>resume</code>. A resumed
   session keeps the folder it ran in.</li>
 <li><strong>The MCP <code>new_session</code></strong> follows the same rules; its <code>worktree</code> argument takes <code>"auto"</code>,
-  <code>"never"</code> or a name.</li>
+  <code>"never"</code> or a name (the session's too, without <code>name</code>).</li>
 <li><strong>Trust</strong> is the repo's: Claude opens a worktree of a repo it trusts, so approving the repo
   (what <code>new --trust</code> does) covers every worktree in it.</li>
 <li><strong>Listing:</strong> REPO shows the repo's name (<code>agent-sessions</code>, not the worktree folder's), and the
