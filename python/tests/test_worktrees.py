@@ -4,6 +4,7 @@ import asyncio
 import json
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -112,6 +113,7 @@ def test_plan_outside_a_repo_never_and_inside_a_worktree_are_none(
     plain.mkdir()
     assert worktrees.plan(plain, worktrees.AUTO, "x").name == ""
     assert worktrees.plan(repo, worktrees.NEVER, "x").name == ""
+    assert worktrees.plan(repo, "", "x").name == ""
     inside = add_worktree(repo, "busy")
     plan = worktrees.plan(inside, worktrees.AUTO, "x")
     assert plan.name == ""
@@ -121,6 +123,18 @@ def test_plan_outside_a_repo_never_and_inside_a_worktree_are_none(
 def test_a_named_worktree_is_kept_as_given(repo: Path) -> None:
     add_worktree(repo, "mine")
     assert worktrees.plan(repo, "mine", "x").name == "mine"
+
+
+def test_a_worktree_asked_for_without_a_name_is_always_made(tmp_path: Path, repo: Path) -> None:
+    folder = repo / ".claude" / "worktrees"
+    plan = worktrees.plan(repo, worktrees.FROM_SESSION, "fix it")
+    assert (plan.name, plan.path, plan.reason) == ("fix-it", folder / "fix-it", worktrees.ASKED)
+    inside = add_worktree(repo, "busy")
+    plan = worktrees.plan(inside, worktrees.FROM_SESSION, "busy")
+    assert (plan.name, plan.path) == ("busy-2", inside / ".claude" / "worktrees" / "busy-2")
+    plain = tmp_path / "plain"
+    plain.mkdir()  # not a repo: claude (or its WorktreeCreate hook) answers, not a silent skip
+    assert worktrees.plan(plain, worktrees.FROM_SESSION, "x").name == "x"
 
 
 def test_a_taken_name_gets_a_suffix(repo: Path) -> None:
@@ -251,6 +265,59 @@ def test_a_named_worktree_and_a_plain_folder(
 
 
 @pytest.mark.usefixtures("git_on_path")
+@pytest.mark.parametrize(
+    "case",
+    [
+        ([], "proj-0930", None),  # None: the config decides
+        (["-n", "fix"], "fix", None),
+        (["-n", "fix", "-w"], "fix", "fix"),
+        (["-w"], "proj-0930", "proj-0930"),
+        (["-n", "fix", "-w", "tree"], "fix", "tree"),
+        (["-w", "tree"], "tree", "tree"),
+    ],
+)
+def test_name_and_worktree_fill_in_for_each_other(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    repo: Path,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[list[str], str, str | None],
+) -> None:
+    """Issue #330's table, for `ccs new` and for `ccs` alone."""
+    flags, session, tree = case
+    contexts: dict[str, core.Context] = {}
+    for mode in ("auto", "never"):
+        write_config(home, f'[new]\nworktree = "{mode}"\n')
+        contexts[mode] = core.Context.load(home, tmux_dir=ctx.tmux_dir)
+    arm(fake_claude, repo)
+    monkeypatch.setattr(core, "default_name", lambda work_dir: f"{work_dir.name}-0930")
+    monkeypatch.setattr(core.Context, "load", staticmethod(lambda *a, **k: ctx))
+    monkeypatch.setattr(cli, "_has_tty", lambda: True)
+    monkeypatch.chdir(repo)
+    asked: list[core.NewRequest] = []
+
+    def keep(_ctx: core.Context, request: core.NewRequest) -> core.NewResult:
+        asked.append(request)
+        msg = "stop here"
+        raise CcError(msg)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(core, "new_session", keep)
+        for argv in (["new", *flags], flags):
+            CliRunner().invoke(cli.app, argv)
+    assert len(asked) == 2
+    assert asked[0] == asked[1]
+    request = replace(asked[0], detach=True, dir=str(repo), backend="bg")
+    for mode, context in contexts.items():
+        core.new_session(context, request, FAST)
+        argv = bg_argv(fake_claude)
+        assert argv[argv.index("--name") + 1] == session
+        by_config = session if mode == "auto" else None
+        assert worktree_arg(fake_claude) == (tree or by_config)
+
+
+@pytest.mark.usefixtures("git_on_path")
 def test_explain_says_whether_a_worktree_is_used(
     ctx: core.Context, fake_claude: FakeClaude, repo: Path
 ) -> None:
@@ -263,6 +330,8 @@ def test_explain_says_whether_a_worktree_is_used(
     )
     assert result.exit_code == 0, result.output
     assert result.output.splitlines()[-1].startswith("worktree: off")
+    bare = CliRunner().invoke(cli.app, ["new", str(repo), "-n", "t1", "-w", "--explain"])
+    assert bare.output.splitlines()[-1] == f"worktree: t1 at {path} ({worktrees.ASKED})"
 
 
 def test_the_cli_and_mcp_pass_the_worktree_choice(monkeypatch: pytest.MonkeyPatch) -> None:

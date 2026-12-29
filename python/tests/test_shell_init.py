@@ -118,6 +118,7 @@ def test_only_dynamic_values_ask_ccs() -> None:
     assert ":ACCOUNT:->dynamic'" in text  # --account: ask ccs
     assert ":MANIFEST:_files'" in text  # a path: zsh itself
     assert ":NAME: '" in text  # a free word: nothing to offer
+    assert "]::NAME: '" in text  # -w's, which may be left out
 
 
 def test_the_header_names_the_file_where_xdg_puts_it() -> None:

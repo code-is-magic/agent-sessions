@@ -1,4 +1,4 @@
-"""The options before the command: `ccs --account NAME [-w NAME|--no-worktree] COMMAND …`.
+"""The options before the command: `ccs --account NAME [-w [NAME]|--no-worktree] COMMAND …`.
 
 An alias such as `cc1` is `ccs --account sub1`, so what a root `--account` means for each command
 is decided here, once, in `USES`. No command may ignore it: `enforce` refuses one that cannot be
@@ -16,10 +16,13 @@ from enum import StrEnum
 
 import typer
 
+from agent_sessions import worktrees
+
 EXIT_USAGE = 2
 
 # The root callback's options, by how many words they take (a test keeps them equal to it).
-VALUE_OPTIONS = frozenset({"-n", "--name", "-w", "--worktree", "--account"})
+WORKTREE = frozenset({"-w", "--worktree"})  # the one option whose word may be left out
+VALUE_OPTIONS = frozenset({"-n", "--name", "--account"}) | WORKTREE
 FLAGS = frozenset(
     {
         "-d",
@@ -194,7 +197,7 @@ class Scan:
 
 
 def scan(argv: list[str]) -> Scan:
-    """Step over the root options as the parser does: `--x v`, `--x=v`, `-nv`, `-dn v`, `--`."""
+    """Step over the root options as parsed: `--x v`, `--x=v`, `-nv`, `-dn v`, `-w`, `--`."""
     account = unknown = ""
     unknown_at = i = 0
     while i < len(argv):
@@ -208,7 +211,7 @@ def scan(argv: list[str]) -> Scan:
         if wrong and not unknown:
             unknown, unknown_at = wrong, i
         i += 1
-        if option in VALUE_OPTIONS and value is None:
+        if option in VALUE_OPTIONS and value is None and not _left_out(option, argv[i:]):
             value = argv[i] if i < len(argv) else ""
             i += 1
         if option == "--account":
@@ -216,17 +219,63 @@ def scan(argv: list[str]) -> Scan:
     return Scan(min(i, len(argv)), account, unknown, unknown_at)
 
 
-def _option(word: str) -> tuple[str, str | None, str]:
+def _left_out(option: str, after: list[str]) -> bool:
+    """Whether `option` is a `-w` without its name: nothing, or another option, comes after it."""
+    return option in WORKTREE and (not after or (after[0].startswith("-") and after[0] != "-"))
+
+
+def name_bare_worktree(
+    argv: list[str], values: frozenset[str], flags: frozenset[str], *, before_command: bool = False
+) -> list[str]:
+    """`argv` with each `-w` that has no name given `worktrees.FROM_SESSION` as its value.
+
+    The parser (Typer's) has no option with an optional value. `values` and `flags` are the
+    options of the command `argv` is for; `before_command` stops at the first other word.
+
+    Raises:
+        typer.BadParameter: `ccs -w new`, which reads as both a name and the command.
+    """
+    named: list[str] = []
+    i = 0
+    while i < len(argv) and argv[i] != "--":
+        word = argv[i]
+        i += 1
+        if word == "-" or not word.startswith("-"):
+            if before_command:
+                i -= 1
+                break
+            named.append(word)
+            continue
+        option, value, _ = _option(word, values, flags)
+        if option not in values or value is not None:
+            named.append(word)
+        elif _left_out(option, argv[i:]):
+            named.append(f"{word}{'=' if word.startswith('--') else ''}{worktrees.FROM_SESSION}")
+        else:
+            if before_command and option in WORKTREE and argv[i] == "new":
+                msg = (
+                    f"{option} new: is `new` the command or the worktree's name? "
+                    "Type `ccs new -w`, or `ccs --worktree=new` for a worktree named new"
+                )
+                raise typer.BadParameter(msg)
+            named += [word, *argv[i : i + 1]]
+            i += 1
+    return [*named, *argv[i:]]
+
+
+def _option(
+    word: str, values: frozenset[str] = VALUE_OPTIONS, flags: frozenset[str] = FLAGS
+) -> tuple[str, str | None, str]:
     """One option word: its (last) option, the value it carries itself, and any unknown one."""
     if word.startswith("--"):
         name, has_value, value = word.partition("=")
-        wrong = "" if name in VALUE_OPTIONS | FLAGS else name
+        wrong = "" if name in values | flags else name
         return name, value if has_value else None, wrong
     for at, letter in enumerate(word[1:], start=2):
         name = f"-{letter}"
-        if name in VALUE_OPTIONS:
+        if name in values:
             return name, word[at:] or None, ""
-        if name not in FLAGS:
+        if name not in flags:
             return name, None, name
     return f"-{word[-1]}", None, ""
 

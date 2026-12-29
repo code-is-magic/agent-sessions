@@ -1841,7 +1841,8 @@ class NewRequest:
     model: str | None = None
     agent: str | None = None
     effort: str | None = None
-    # A worktree name, "auto" or "never" ("" too); None: `[new] worktree`. Keepalive, resume and
+    # A worktree name (the session's too, without `name`), `worktrees.FROM_SESSION`, "auto" or
+    # "never" ("" too); None: `[new] worktree`. Keepalive, resume and
     # adopt leave it "": only a new session asked for by someone gets one by default (issue #30).
     worktree: str | None = ""
     trust: bool = True
@@ -1876,6 +1877,11 @@ def default_name(work_dir: Path, now: datetime | None = None) -> str:
     """`<dir>-<HHMM>`, local time."""
     now = now or datetime.now(tz=UTC).astimezone()
     return f"{work_dir.name or 'session'}-{now:%H%M}"
+
+
+def _asked_name(request: NewRequest, work_dir: Path) -> str:
+    """A new session's name before `unique_name`: its own, else its worktree's, else the default."""
+    return request.name or worktrees.given_name(request.worktree) or default_name(work_dir)
 
 
 def unique_name(base: str, taken: set[str]) -> str:
@@ -2731,7 +2737,7 @@ def _plan_new(ctx: Context, request: NewRequest, *, unique: bool) -> tuple[Launc
     )
     if trust_note:
         notes.append(trust_note)
-    base = request.name or default_name(work_dir)
+    base = _asked_name(request, work_dir)
     name = unique_name(base, _live_names(ctx)) if unique else base
     tree = _worktree_plan(ctx, request, work_dir, name)
     if tree.name:
@@ -2783,7 +2789,7 @@ def explain_new(ctx: Context, request: NewRequest) -> list[str]:
     cfg = ctx.config.new
     target = request.dir or (cfg.detached_default_dir if request.detach else ".")
     work_dir, _ = resolve_dir(target, expand(cfg.code_dir, ctx.paths.home), create=False)
-    name = unique_name(request.name or default_name(work_dir), _live_names(ctx))
+    name = unique_name(_asked_name(request, work_dir), _live_names(ctx))
     tree = _worktree_plan(ctx, request, work_dir, name)
     where = f"{tree.name} at {tree.path or '?'} ({tree.reason})" if tree.name else tree.reason
     if not ctx.multi:
