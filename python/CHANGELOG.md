@@ -7,6 +7,20 @@ Sections here are written by the release PR (`make release-pr`) from the fragmen
 the section as the GitHub release notes.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions: [SemVer](https://semver.org).
 
+## [0.46.0] - 2026-12-29
+
+### Added
+
+- `-w` works without a name, making a git worktree named after the session, and `-w NAME` without `-n` names the session too (https://github.com/code-is-magic/agent-sessions/issues/330). (#331)
+
+### Changed
+
+- Links to this project's issues point at its new home, https://github.com/code-is-magic/agent-sessions: the old issue addresses stopped working when the repository moved. (#323)
+
+### Fixed
+
+- Cancelling `ccs new`, `ccs resume` or bare `ccs` before you are attached (Ctrl+C, or closing the terminal) now undoes the start: the session it was starting is stopped, its record and launch files and any untouched worktree and branch it made are removed, and a resumed conversation goes back to stopped. `ccs doctor` lists a start that was killed outright. (#321)
+
 ## [0.45.1] - 2026-12-24
 
 ### Changed
