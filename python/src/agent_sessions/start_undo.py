@@ -138,9 +138,9 @@ def _undo_held(
         return report
     _forget_record(ctx, ledger, stopped.job, report)
     _remove_files(ctx, ledger)
-    if alone:
-        if ledger.worktree is not None and stopped.job is not None and stopped.job.pid is None:
-            _await_late_worktree(ledger.worktree.path, deadline)
+    if alone and stopped.job is not None and stopped.job.pid is None:
+        _remove_late_worktree(ctx, ledger, deadline, report)
+    elif alone:
         _remove_worktree(ctx, ledger, deadline, report)
     elif ledger.worktree is not None and ledger.worktree.path.exists():
         report.kept.append(f"worktree {ledger.worktree.path}: another ccs is starting a session")
@@ -317,8 +317,11 @@ def _remove_files(ctx: core.Context, ledger: start_guard.Ledger) -> None:
                 path.unlink(missing_ok=True)
 
 
+NO_FSMONITOR = ("-c", "core.fsmonitor=false")  # it could run a command the repo's config names
+
+
 def _git(path: Path, *args: str) -> str | None:
-    return worktrees.git(path, "-c", "core.fsmonitor=false", *args)
+    return worktrees.git(path, *NO_FSMONITOR, *args)
 
 
 def _other_use(ctx: core.Context, ledger: start_guard.Ledger, path: Path) -> str:
@@ -359,14 +362,15 @@ def _remove_worktree(
         return
     try:
         problem = _worktree_problem(ctx, ledger, made, tip)
+        locked = _lock_reason(made.path) is not None  # by a dead claude, when there is no problem
     except (CcError, OSError) as error:
-        problem = f"it could not be checked ({error})"
+        problem, locked = f"it could not be checked ({error})", False
     if problem:
         keep(f"{problem}; branch {made.branch}")
         return
-    if _lock_reason(made.path) is not None:  # a dead claude's: `_worktree_problem` looked
+    if locked:
         _git(made.root, "worktree", "unlock", str(made.path))
-    refused = worktrees.refusal(made.root, "worktree", "remove", str(made.path))
+    refused = worktrees.refusal(made.root, *NO_FSMONITOR, "worktree", "remove", str(made.path))
     if refused:
         keep(f"git would not remove it ({refused}); branch {made.branch}")
         return
@@ -403,8 +407,21 @@ def _lock_problem(path: Path) -> str:
     return ""
 
 
-def _await_late_worktree(path: Path, deadline: float) -> None:
-    """Wait until the worktree is there and its claude gone, or for `LATE_FOR` seconds.
+def _remove_late_worktree(
+    ctx: core.Context, ledger: start_guard.Ledger, deadline: float, r: Report
+) -> None:
+    """`_remove_worktree` for a job stopped before it had a process: only once claude is done."""
+    made = ledger.worktree
+    if made is None:
+        return
+    if _await_late_worktree(made.path, deadline):
+        _remove_worktree(ctx, ledger, deadline, r)
+    elif made.path.exists():
+        r.kept.append(f"worktree {made.path}: claude may still be making it; branch {made.branch}")
+
+
+def _await_late_worktree(path: Path, deadline: float) -> bool:
+    """Whether the worktree is there and its claude gone, within `LATE_FOR` seconds.
 
     A job that was listed without a process may have been taken up by one just before the stop:
     that claude still makes the worktree, and only then ends.
@@ -413,8 +430,9 @@ def _await_late_worktree(path: Path, deadline: float) -> None:
     while time.monotonic() < until:
         with contextlib.suppress(Unreadable):  # half made
             if path.exists() and _lock_reason(path) and not _lock_problem(path):
-                return
+                return True
         time.sleep(LOOK)
+    return False
 
 
 def _worktree_problem(

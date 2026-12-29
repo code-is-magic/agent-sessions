@@ -599,6 +599,22 @@ def test_a_worktree_with_a_lock_that_is_not_a_dead_claudes_is_kept(
     assert said in capsys.readouterr().err
 
 
+def test_the_undo_runs_no_command_from_the_repo_s_git_config(
+    ctx: core.Context, fake_claude: FakeClaude, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran = repo.parent / "fsmonitor-ran"
+    hook = repo.parent / "fsmonitor"
+    hook.write_text(f"#!/bin/sh\n: > '{ran}'\n")
+    hook.chmod(0o755)
+
+    def configure() -> None:
+        git(repo, "config", "core.fsmonitor", str(hook))
+
+    cancel_in_worktree(ctx, fake_claude, repo, monkeypatch, configure)
+    assert not worktree_of(repo).exists()
+    assert not ran.exists()
+
+
 def test_git_s_reason_is_said_when_it_refuses(repo: Path) -> None:
     assert not worktrees.refusal(repo, "status")
     assert "not a working tree" in worktrees.refusal(repo, "worktree", "remove", "nowhere")
@@ -826,15 +842,43 @@ def test_a_cancel_before_claude_printed_the_id_finds_the_job_by_name_and_time(
     assert sessions.read(ctx.paths) == {}
 
 
+def listed_without_a_process(fake: FakeClaude, repo: Path) -> None:
+    """This start's job, which no process has yet; no worktree is made."""
+    armed(fake, repo)
+    job = {**fixture_json("agents_live.json")[0], "name": "t1", "cwd": str(repo.resolve())}
+    job.update(startedAt=int(time.time() * 1000) + 5000, pid=None)
+    fake.agents([job], include_all=True)
+    fake.set("bg", worktree=False)
+
+
+def test_a_worktree_claude_may_still_be_making_is_kept(
+    ctx: core.Context,
+    fake_claude: FakeClaude,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """It is there, but not locked yet when the wait is over: its claude may run."""
+    listed_without_a_process(fake_claude, repo)
+    monkeypatch.setattr(start_undo, "LATE_FOR", 0.3)
+    forget = start_undo._forget_record
+
+    def half_made(*args: object, **kwargs: object) -> None:
+        git(repo, "worktree", "add", "-q", "-b", "worktree-wt1", str(worktree_of(repo)))
+        forget(*args, **kwargs)  # type: ignore[arg-type] a pass-through wrapper
+
+    monkeypatch.setattr(start_undo, "_forget_record", half_made)
+    interrupt(monkeypatch, process.Claude, "start_background", after=True)
+    assert bg_cancelled(ctx, repo, "wt1") == 130
+    assert worktree_of(repo).exists()
+    assert "claude may still be making it" in capsys.readouterr().err
+
+
 def test_a_worktree_claude_makes_while_its_job_is_stopped_is_removed_too(
     ctx: core.Context, fake_claude: FakeClaude, repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The job was listed before any process had it: one takes it up, then ends."""
-    armed(fake_claude, repo)
-    job = {**fixture_json("agents_live.json")[0], "name": "t1", "cwd": str(repo.resolve())}
-    job.update(startedAt=int(time.time() * 1000) + 5000, pid=None)
-    fake_claude.agents([job], include_all=True)
-    fake_claude.set("bg", worktree=False)
+    listed_without_a_process(fake_claude, repo)
     maker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1)"])
     reason = f"claude session t1 (pid {maker.pid} start now)"
 
